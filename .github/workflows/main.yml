@@ -1,31 +1,37 @@
-name: llama.cpp prism — Windows x64 CUDA Pascal sm_61 (v2)
+name: llama.cpp prism — Windows x64 CUDA Pascal sm_61 (v3 full replace)
 
 on:
   workflow_dispatch:
     inputs:
       llama_cpp_ref:
-        description: "ggml-org/llama.cpp: ветка/тег/коммит"
+        description: "ggml-org/llama.cpp: branch/tag/commit"
         required: true
         default: "master"
+      cuda_version:
+        description: "CUDA Toolkit version. Для sm_61 надёжнее 12.4.0; 12.8.0 deprecated для Pascal."
+        required: true
+        default: "12.4.0"
       cccl_tag:
-        description: "CCCL tag (для CTK 12.x нужен 3.4.x)"
+        description: "CCCL tag. Для CUDA 12.x обычно v3.4.3."
         required: true
         default: "v3.4.3"
+      fa_quants:
+        description: "FlashAttention KV combos. Для q8_0 KV оставь q8_0-q8_0;f16-f16."
+        required: true
+        default: "q8_0-q8_0;f16-f16"
 
 permissions:
   contents: read
 
 concurrency:
-  group: prism-sm61
+  group: prism-sm61-${{ github.workflow }}
   cancel-in-progress: true
 
 jobs:
   build:
     runs-on: windows-2022
-    timeout-minutes: 180
-    defaults:
-      run:
-        shell: pwsh
+    timeout-minutes: 240
+
     env:
       NVCC_PREPEND_FLAGS: "-allow-unsupported-compiler"
 
@@ -37,166 +43,416 @@ jobs:
           ref: ${{ inputs.llama_cpp_ref }}
           path: llama.cpp
 
-      - name: Install CUDA 12.8.0 (network + VS integration)
+      - name: Install CUDA Toolkit
         uses: Jimver/cuda-toolkit@v0.2.36
         with:
-          cuda: "12.8.0"
+          cuda: ${{ inputs.cuda_version }}
           method: network
           sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "thrust", "visual_studio_integration"]'
 
-      - name: Self-heal CUDA toolset for VS + проверка компонентов
+      - name: Self-heal CUDA VS toolset and verify files
+        shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $vs  = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+
+          $cudaInput = "${{ inputs.cuda_version }}"
+          $parts = $cudaInput.Split('.')
+          $toolset = "$($parts[0]).$($parts[1])"
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) {
+            throw "vswhere.exe not found: $vswhere"
+          }
+
+          $vs = & $vswhere -latest -property installationPath
+          if (-not $vs) {
+            throw "Visual Studio installation not found"
+          }
+
+          $vcvarsall = Join-Path $vs "VC\Auxiliary\Build\vcvarsall.bat"
+          if (-not (Test-Path $vcvarsall)) {
+            throw "vcvarsall.bat not found: $vcvarsall"
+          }
+
           $dst = Join-Path $vs "MSBuild\Microsoft\VC\v170\BuildCustomizations"
-          if (-not (Test-Path (Join-Path $dst "CUDA 12.8.props"))) {
+          $props = "CUDA $toolset.props"
+
+          if (-not (Test-Path (Join-Path $dst $props))) {
             $src = Join-Path $env:CUDA_PATH "extras\visual_studio_integration\MSBuildExtensions"
-            if (Test-Path $src) { Copy-Item "$src\*" $dst -Force }
+            if (Test-Path $src) {
+              Copy-Item "$src\*" $dst -Force
+            }
           }
-          if (-not (Test-Path (Join-Path $dst "CUDA 12.8.props"))) { throw "No CUDA toolset: CUDA 12.8.props нет в $dst" }
-          foreach ($f in "include\cuda_runtime.h","lib\x64\cudart.lib","lib\x64\cublas.lib","lib\x64\cublasLt.lib",
-                         "bin\nvcc.exe","bin\cudart64_12.dll","bin\cublas64_12.dll","bin\cublasLt64_12.dll") {
-            if (-not (Test-Path (Join-Path $env:CUDA_PATH $f))) { throw "CUDA component missing: $f" }
+
+          if (-not (Test-Path (Join-Path $dst $props))) {
+            throw "No CUDA toolset: $props not found in $dst"
           }
+
+          foreach ($f in @(
+            "include\cuda_runtime.h",
+            "lib\x64\cudart.lib",
+            "lib\x64\cublas.lib",
+            "lib\x64\cublasLt.lib",
+            "bin\nvcc.exe",
+            "bin\cudart64_12.dll",
+            "bin\cublas64_12.dll",
+            "bin\cublasLt64_12.dll"
+          )) {
+            $p = Join-Path $env:CUDA_PATH $f
+            if (-not (Test-Path $p)) {
+              throw "CUDA component missing: $p"
+            }
+          }
+
           nvcc --version
 
-      # --- КЛЮЧЕВОЕ ОТЛИЧИЕ v2: CCCL тянем сами, CMake получает готовую папку ---
-      - name: Fetch CCCL (git -> nearest 3.4.x -> zip), с проверкой
+          Add-Content -Path $env:GITHUB_ENV -Value "VCVARSALL=$vcvarsall"
+
+      - name: Fetch CCCL source without CMake FetchContent git step
+        shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+
           $repo = "https://github.com/NVIDIA/cccl.git"
-          $tag  = "${{ inputs.cccl_tag }}"
-          $dir  = Join-Path $env:RUNNER_TEMP "cccl-src"
-          $got  = $false
+          $tag = "${{ inputs.cccl_tag }}"
+          $base = Join-Path $env:RUNNER_TEMP "cccl"
+          $dir = Join-Path $base "src"
+          $got = $false
+
+          if (Test-Path $base) {
+            Remove-Item $base -Recurse -Force
+          }
+          New-Item -ItemType Directory -Force $base | Out-Null
 
           for ($i = 1; $i -le 3 -and -not $got; $i++) {
-            if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
-            git clone --depth 1 --single-branch --branch $tag $repo $dir
-            if ($LASTEXITCODE -eq 0) { $got = $true } else { Start-Sleep -Seconds (10 * $i) }
-          }
+            if (Test-Path $dir) {
+              Remove-Item $dir -Recurse -Force
+            }
 
-          if (-not $got) {
-            Write-Host "Тег $tag не клонируется — ищу ближайший доступный v3.4.*"
-            $tags = git ls-remote --tags --refs $repo "v3.4.*" |
-                    ForEach-Object { ($_ -split "`t")[1] -replace 'refs/tags/','' } |
-                    Sort-Object { [version]($_ -replace '^v','') }
-            if ($tags) {
-              $tag = $tags[-1]
-              Write-Host "Пробую $tag"
-              if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
-              git clone --depth 1 --single-branch --branch $tag $repo $dir
-              if ($LASTEXITCODE -eq 0) { $got = $true }
+            git clone --depth 1 --single-branch --branch $tag $repo $dir
+
+            if ($LASTEXITCODE -eq 0) {
+              $got = $true
+            } else {
+              Start-Sleep -Seconds (10 * $i)
             }
           }
 
           if (-not $got) {
-            Write-Host "git недоступен — качаю архивом"
-            $zip = Join-Path $env:RUNNER_TEMP "cccl.zip"
-            Invoke-WebRequest "https://codeload.github.com/NVIDIA/cccl/zip/refs/tags/$tag" -OutFile $zip
-            Expand-Archive $zip -DestinationPath (Join-Path $env:RUNNER_TEMP "cccl-x") -Force
-            $dir = (Get-ChildItem (Join-Path $env:RUNNER_TEMP "cccl-x") -Directory | Select-Object -First 1).FullName
+            Write-Host "Tag $tag failed to clone. Looking for nearest v3.4.* tag."
+
+            $tags = git ls-remote --tags --refs $repo "v3.4.*" |
+              ForEach-Object { ($_ -split "`t")[1] -replace 'refs/tags/', '' } |
+              Sort-Object { [version]($_ -replace '^v', '') }
+
+            if ($tags) {
+              $tag = $tags[-1]
+              Write-Host "Trying nearest tag: $tag"
+
+              if (Test-Path $dir) {
+                Remove-Item $dir -Recurse -Force
+              }
+
+              git clone --depth 1 --single-branch --branch $tag $repo $dir
+
+              if ($LASTEXITCODE -eq 0) {
+                $got = $true
+              }
+            }
           }
 
-          foreach ($f in "CMakeLists.txt","cub/cub/version.cuh","thrust/thrust/version.h") {
-            if (-not (Test-Path (Join-Path $dir $f))) { throw "CCCL source invalid ($f отсутствует): $dir" }
+          if (-not $got) {
+            Write-Host "Git clone failed. Falling back to codeload archive for $tag."
+
+            $zip = Join-Path $base "cccl.zip"
+            Invoke-WebRequest "https://codeload.github.com/NVIDIA/cccl/zip/refs/tags/$tag" -OutFile $zip -UseBasicParsing
+
+            $x = Join-Path $base "x"
+            Expand-Archive -Path $zip -DestinationPath $x -Force
+
+            $dir = (Get-ChildItem $x -Directory | Select-Object -First 1).FullName
           }
-          $sha = (git -C $dir rev-parse --short HEAD 2>$null)
-          if (-not $sha) { $sha = "archive" }
-          Write-Host "CCCL: $tag ($sha) -> $dir"
-          "CCCL_DIR=$dir" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
-          "CCCL_TAG=$tag" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
-          "CCCL_SHA=$sha" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
 
-      - name: Configure (sm_61-real, MMQ, AVX2, FA q8_0, локальный CCCL)
+          foreach ($f in @(
+            "CMakeLists.txt",
+            "cub/cub/version.cuh",
+            "thrust/thrust/version.h"
+          )) {
+            if (-not (Test-Path (Join-Path $dir $f))) {
+              throw "CCCL source invalid: missing $f in $dir"
+            }
+          }
+
+          $sha = git -C $dir rev-parse --short HEAD 2>$null
+          if (-not $sha) {
+            $sha = "archive"
+          }
+
+          $fwd = $dir -replace '\\', '/'
+
+          Write-Host "CCCL ready: $tag ($sha) -> $fwd"
+
+          foreach ($line in @(
+            "CCCL_DIR=$dir",
+            "CCCL_DIR_FWD=$fwd",
+            "CCCL_TAG=$tag",
+            "CCCL_SHA=$sha"
+          )) {
+            Add-Content -Path $env:GITHUB_ENV -Value $line
+          }
+
+      - name: Install Ninja
+        shell: pwsh
+        run: |
+          choco install ninja -y --no-progress
+
+      - name: Configure with Ninja Multi-Config
+        shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $fa = "q8_0-q8_0;f16-f16;q4_0-q4_0"
-          cmake -S llama.cpp -B build -G "Visual Studio 17 2022" -A x64 -T "cuda=$env:CUDA_PATH" `
-            "-DGGML_CUDA=ON" `
-            "-DCMAKE_CUDA_ARCHITECTURES=61-real" `
-            "-DGGML_CUDA_FORCE_MMQ=ON" `
-            "-DGGML_CUDA_FA_QUANTS=$fa" `
-            "-DGGML_CUDA_CCCL_VERSION:STRING=$env:CCCL_TAG" `
-            "-DFETCHCONTENT_SOURCE_DIR_CCCL=$env:CCCL_DIR" `
-            "-DFETCHCONTENT_QUIET=OFF" `
-            "-DGGML_NATIVE=OFF" "-DGGML_AVX=ON" "-DGGML_AVX2=ON" "-DGGML_BMI2=ON" "-DGGML_AVX512=OFF" `
-            "-DBUILD_SHARED_LIBS=ON" "-DGGML_BACKEND_DL=OFF" "-DGGML_CPU_ALL_VARIANTS=OFF" `
-            "-DLLAMA_OPENSSL=OFF" `
-            "-DLLAMA_BUILD_TESTS=OFF" "-DLLAMA_BUILD_EXAMPLES=OFF" `
-            "-DLLAMA_BUILD_SERVER=ON" "-DLLAMA_BUILD_TOOLS=ON" "-DLLAMA_BUILD_APP=OFF"
-          if ($LASTEXITCODE -ne 0) { throw "configure failed: $LASTEXITCODE" }
 
-      - name: Ассерт конфигурации (ловит обрезанные значения сразу)
+          $fa = "${{ inputs.fa_quants }}"
+
+          $cmakeArgs = @(
+            '-S llama.cpp'
+            '-B build'
+            '-G "Ninja Multi-Config"'
+            '-DCMAKE_BUILD_TYPE=Release'
+            "-DCMAKE_CUDA_COMPILER=`"$env:CUDA_PATH\bin\nvcc.exe`""
+            '-DCMAKE_CUDA_ARCHITECTURES="61-real"'
+            '-DGGML_CUDA=ON'
+            '-DGGML_CUDA_FORCE_MMQ=ON'
+            '-DGGML_CUDA_FORCE_CUBLAS=OFF'
+            '-DGGML_CUDA_FA=ON'
+            "-DGGML_CUDA_FA_QUANTS=`"$fa`""
+            '-DGGML_CUDA_FA_ALL_QUANTS=OFF'
+            '-DGGML_CUDA_GRAPHS=OFF'
+            '-DGGML_CUDA_NO_VMM=ON'
+            '-DGGML_CUDA_NO_PEER_COPY=ON'
+            '-DGGML_CUDA_COMPRESSION_MODE=none'
+            '-DGGML_CUDA_NCCL=OFF'
+            "-DGGML_CUDA_CCCL_VERSION:STRING=`"$env:CCCL_TAG`""
+            "-DFETCHCONTENT_SOURCE_DIR_CCCL=`"$env:CCCL_DIR_FWD`""
+            '-DFETCHCONTENT_QUIET=OFF'
+            '-DGGML_NATIVE=OFF'
+            '-DGGML_AVX=ON'
+            '-DGGML_AVX2=ON'
+            '-DGGML_BMI2=ON'
+            '-DGGML_AVX512=OFF'
+            '-DGGML_OPENMP=OFF'
+            '-DBUILD_SHARED_LIBS=ON'
+            '-DGGML_BACKEND_DL=ON'
+            '-DGGML_CPU_ALL_VARIANTS=OFF'
+            '-DLLAMA_OPENSSL=OFF'
+            '-DLLAMA_BUILD_TESTS=OFF'
+            '-DLLAMA_BUILD_EXAMPLES=OFF'
+            '-DLLAMA_BUILD_SERVER=ON'
+            '-DLLAMA_BUILD_TOOLS=ON'
+            '-DLLAMA_BUILD_APP=OFF'
+            '-DCMAKE_CUDA_FLAGS="-Wno-deprecated-gpu-targets"'
+          )
+
+          $cmd = '"{0}" x64 >nul && cmake {1} 2>&1' -f $env:VCVARSALL, ($cmakeArgs -join ' ')
+
+          & cmd.exe /c $cmd | Tee-Object -FilePath configure.log
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "configure failed: exit code $LASTEXITCODE"
+          }
+
+      - name: Assert CMake cache values
+        shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+
+          if (-not (Test-Path build/CMakeCache.txt)) {
+            throw "build/CMakeCache.txt not found"
+          }
+
           $cache = Get-Content build/CMakeCache.txt
+
+          $fa = ($cache | Select-String '^GGML_CUDA_FA_QUANTS:').Line
           $cccl = ($cache | Select-String '^GGML_CUDA_CCCL_VERSION:').Line
-          $fa   = ($cache | Select-String '^GGML_CUDA_FA_QUANTS:').Line
           $arch = ($cache | Select-String '^CMAKE_CUDA_ARCHITECTURES:').Line
-          Write-Host "$cccl`n$fa`n$arch"
-          if ($cccl -notmatch [regex]::Escape($env:CCCL_TAG)) { throw "CCCL tag доехал битым: $cccl (ожидался $env:CCCL_TAG)" }
-          if ($fa -notmatch 'q8_0-q8_0')                    { throw "FA q8_0 не в списке: $fa" }
-          if ($arch -notmatch '61')                         { throw "sm_61 не в арх-листе: $arch" }
-          if (-not (Test-Path build/_deps/cccl-src))        { Write-Host "note: cccl-src не создан (используется внешний путь) — это нормально" }
+          $dl = ($cache | Select-String '^GGML_BACKEND_DL:').Line
+          $mmq = ($cache | Select-String '^GGML_CUDA_FORCE_MMQ:').Line
+          $graphs = ($cache | Select-String '^GGML_CUDA_GRAPHS:').Line
+          $vmm = ($cache | Select-String '^GGML_CUDA_NO_VMM:').Line
 
-      - name: Build (llama-server + llama-bench)
-        run: |
-          cmake --build build --config Release --target llama-server llama-bench --parallel 3
-          if ($LASTEXITCODE -ne 0) { throw "build failed: $LASTEXITCODE" }
+          Write-Host "FA: $fa"
+          Write-Host "CCCL: $cccl"
+          Write-Host "ARCH: $arch"
+          Write-Host "BACKEND_DL: $dl"
+          Write-Host "FORCE_MMQ: $mmq"
+          Write-Host "GRAPHS: $graphs"
+          Write-Host "NO_VMM: $vmm"
 
-      - name: Assemble prism payload (самодостаточная папка)
+          if ($fa -notmatch 'q8_0-q8_0') {
+            throw "FA q8_0-q8_0 missing in cache: $fa"
+          }
+
+          if ($cccl -notmatch [regex]::Escape($env:CCCL_TAG)) {
+            throw "CCCL tag broken in cache: $cccl, expected $env:CCCL_TAG"
+          }
+
+          if ($arch -notmatch '61') {
+            throw "sm_61 missing in cache: $arch"
+          }
+
+          if ($dl -notmatch 'ON') {
+            throw "GGML_BACKEND_DL is not ON: $dl"
+          }
+
+          if ($mmq -notmatch 'ON') {
+            throw "GGML_CUDA_FORCE_MMQ is not ON: $mmq"
+          }
+
+      - name: Build llama-server and llama-bench
+        shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $bin = (Get-ChildItem build -Recurse -Filter llama-server.exe | Select-Object -First 1).DirectoryName
+
+          $cmd = '"{0}" x64 >nul && cmake --build build --config Release --target llama-server llama-bench -- -j 4 2>&1' -f $env:VCVARSALL
+
+          & cmd.exe /c $cmd | Tee-Object -FilePath build.log
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "build failed: exit code $LASTEXITCODE"
+          }
+
+      - name: Assemble prism payload
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $server = Get-ChildItem build -Recurse -Filter llama-server.exe | Select-Object -First 1
+          if (-not $server) {
+            throw "llama-server.exe not found under build/"
+          }
+
+          $bin = $server.DirectoryName
           $out = "payload/prism"
+
           New-Item -ItemType Directory -Force $out | Out-Null
-          Copy-Item "$bin\*.dll" $out
-          Copy-Item "$bin\llama-server.exe" "$out\llama-server-real.exe"
-          Copy-Item "$bin\llama-bench.exe" $out
-          Copy-Item "$env:CUDA_PATH\bin\cudart64_12.dll","$env:CUDA_PATH\bin\cublas64_12.dll","$env:CUDA_PATH\bin\cublasLt64_12.dll" $out
-          Copy-Item "$env:SystemRoot\System32\msvcp140.dll","$env:SystemRoot\System32\vcruntime140.dll","$env:SystemRoot\System32\vcruntime140_1.dll" $out
+
+          Copy-Item "$bin\*.dll" $out -Force
+          Copy-Item $server.FullName "$out\llama-server-real.exe" -Force
+
+          $bench = Get-ChildItem build -Recurse -Filter llama-bench.exe | Select-Object -First 1
+          if ($bench) {
+            Copy-Item $bench.FullName "$out\llama-bench.exe" -Force
+          }
+
+          Copy-Item "$env:CUDA_PATH\bin\cudart64_12.dll" $out -Force
+          Copy-Item "$env:CUDA_PATH\bin\cublas64_12.dll" $out -Force
+          Copy-Item "$env:CUDA_PATH\bin\cublasLt64_12.dll" $out -Force
+
+          foreach ($f in @(
+            "msvcp140.dll",
+            "vcruntime140.dll",
+            "vcruntime140_1.dll"
+          )) {
+            $p = Join-Path $env:SystemRoot "System32\$f"
+            if (Test-Path $p) {
+              Copy-Item $p $out -Force
+            }
+          }
+
           $vcomp = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022\*\VC\Redist\MSVC\*\x64\Microsoft.VC*.OpenMP\vcomp140.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($vcomp) { Copy-Item $vcomp.FullName $out } else { Write-Warning "vcomp140.dll не найден" }
+          if ($vcomp) {
+            Copy-Item $vcomp.FullName $out -Force
+          }
+
+          $required = @(
+            "llama-server-real.exe",
+            "ggml-cuda.dll",
+            "ggml.dll",
+            "ggml-base.dll",
+            "ggml-cpu.dll",
+            "llama.dll",
+            "cudart64_12.dll",
+            "cublas64_12.dll",
+            "cublasLt64_12.dll"
+          )
+
+          $missing = $required | Where-Object { -not (Test-Path (Join-Path $out $_)) }
+          if ($missing) {
+            throw "Missing payload files: $($missing -join ', ')"
+          }
+
           $commit = git -C llama.cpp rev-parse --short HEAD
+
           @(
             "build_date : $(Get-Date -Format o)"
             "source     : ggml-org/llama.cpp @ ${{ inputs.llama_cpp_ref }} ($commit)"
-            "cuda       : 12.8.0 | arch: sm_61-real (Pascal) | FORCE_MMQ=ON"
+            "cuda       : ${{ inputs.cuda_version }} | arch: sm_61-real (Pascal) | FORCE_MMQ=ON"
             "cccl       : $env:CCCL_TAG ($env:CCCL_SHA)"
-            "fa_quants  : q8_0-q8_0;f16-f16;q4_0-q4_0"
-            "cpu        : AVX2+FMA+F16C+BMI2, AVX512=OFF, native=OFF"
+            "fa_quants  : ${{ inputs.fa_quants }}"
+            "backends   : GGML_BACKEND_DL=ON, shared DLLs"
+            "stability  : GRAPHS=OFF, NO_VMM=ON, NO_PEER_COPY=ON, COMPRESSION=none, NCCL=OFF, OPENMP=OFF"
+            "cpu        : AVX2+BMI2, AVX512=OFF, NATIVE=OFF"
           ) | Set-Content "$out\BUILD_INFO.txt"
+
           @(
             '@echo off'
             'cd /d "%~dp0"'
             'echo === version ==='
             'llama-server-real.exe --version'
-            'echo === devices (ожидаем CUDA0: GTX 1080 Ti) ==='
-            'llama-server-real.exe --list-devices'
+            'echo.'
+            'echo === files ==='
+            'dir /b *.dll *.exe'
             'pause'
-          ) | Set-Content "$out\check.cmd" -Encoding ASCII
+          ) | Set-Content "$out\check.cmd" -Encoding ascii
 
-      - name: Smoke test (PATH без CUDA — папка обязана быть самодостаточной)
+      - name: Smoke test payload
+        shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+
           $out = (Resolve-Path "payload/prism").Path
           $env:PATH = "$out;$env:SystemRoot\System32;$env:SystemRoot"
+
           & "$out\llama-server-real.exe" --version
-          if ($LASTEXITCODE -ne 0) { throw "smoke test failed: $LASTEXITCODE" }
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "smoke test failed: exit code $LASTEXITCODE"
+          }
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: llama.cpp-prism-sm61-cuda12.8-avx2
+          name: llama.cpp-prism-sm61-cuda${{ inputs.cuda_version }}-avx2
           path: payload/prism/*
           if-no-files-found: error
 
-      - name: Диагностика при падении
+      - name: Print errors on failure
         if: failure()
+        shell: pwsh
         run: |
-          if (Test-Path build/CMakeCache.txt) {
-            Write-Host "=== relevant cache ==="
-            Get-Content build/CMakeCache.txt | Select-String 'GGML_CUDA|CMAKE_CUDA_ARCH|FETCHCONTENT|LLAMA_'
+          foreach ($f in @("configure.log", "build.log")) {
+            if (Test-Path $f) {
+              Write-Host "=== $f tail 300 ==="
+              Get-Content $f -Tail 300
+
+              Write-Host "=== $f errors ==="
+              Get-Content $f |
+                Select-String -Pattern "error|fatal|FAILED|nvcc|cc1plus|cl\.exe|undefined|cannot|No such|Access is denied|MSB|LNK" -Context 2,10 |
+                Select-Object -First 150
+            }
           }
-          Get-ChildItem build -Recurse -Include *.log -ErrorAction SilentlyContinue |
-            Select-Object -First 5 | ForEach-Object {
-              Write-Host "=== $($_.FullName) (tail) ==="; Get-Content $_.FullName -Tail 60 }
+
+          if (Test-Path build/CMakeCache.txt) {
+            Write-Host "=== relevant CMake cache ==="
+            Get-Content build/CMakeCache.txt |
+              Select-String "GGML_CUDA|CMAKE_CUDA_ARCH|FETCHCONTENT|GGML_BACKEND|LLAMA_BUILD|GGML_NATIVE|GGML_AVX|GGML_OPENMP"
+          }
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: prism-sm61-logs
+          path: |
+            configure.log
+            build.log
+          if-no-files-found: ignore
