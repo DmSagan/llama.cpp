@@ -10,13 +10,15 @@ jobs:
       - name: Checkout llama.cpp
         uses: actions/checkout@v4
 
-      - name: Setup MSVC x64
+      - name: Setup MSVC x64 (v143)
         uses: ilammy/msvc-dev-cmd@v1
+        with:
+          toolset: '14.3'
 
-      - name: Setup CUDA 12.6
+      - name: Setup CUDA 12.8
         uses: Jimver/cuda-toolkit@v0.2.21
         with:
-          cuda: '12.6.3'
+          cuda: '12.8.1'
           sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "curand", "curand_dev"]'
 
       - name: Configure CMake (Ninja + Pascal sm_61)
@@ -49,3 +51,4 @@ jobs:
         with:
           name: llama-server-win-cuda-sm61
           path: dist/*
+
