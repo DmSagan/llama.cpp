@@ -1,51 +1,120 @@
-name: Build llama.cpp Windows CUDA sm_61
+name: llama.cpp prism — Windows x64 CUDA Pascal sm_61
 
 on:
   workflow_dispatch:
+    inputs:
+      llama_cpp_ref:
+        description: "ggml-org/llama.cpp: ветка/тег/коммит (master = актуальный)"
+        required: true
+        default: "master"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prism-sm61
+  cancel-in-progress: true
 
 jobs:
   build:
-    runs-on: windows-2022
+    runs-on: windows-2022        # VS 17 2022; windows-latest/VS2026 ломает cudafe++ CUDA 12.x
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      NVCC_PREPEND_FLAGS: "-allow-unsupported-compiler"  # страховка от более нового MSVC на раннере
 
     steps:
-      - name: Checkout llama.cpp
+      - name: Checkout ggml-org/llama.cpp
         uses: actions/checkout@v4
-
-      - name: Setup CUDA 12.8
-        uses: Jimver/cuda-toolkit@v0.2.21
         with:
-          cuda: '12.8.0'
-          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "curand", "curand_dev", "visual_studio_integration"]'
+          repository: ggml-org/llama.cpp
+          ref: ${{ inputs.llama_cpp_ref }}
+          path: llama.cpp
 
-      - name: Configure CMake
+      - name: Install CUDA 12.8.0 (network + VS integration)
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: "12.8.0"           # 12.x — последняя линейка с sm_61; CUDA 13 Pascal не умеет
+          method: network
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "thrust", "visual_studio_integration"]'
+
+      - name: Self-heal CUDA toolset for VS + проверка компонентов
         run: |
-          cmake -B build -G "Visual Studio 17 2022" -A x64 `
+          $ErrorActionPreference = "Stop"
+          $vs  = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $dst = Join-Path $vs "MSBuild\Microsoft\VC\v170\BuildCustomizations"
+          if (-not (Test-Path (Join-Path $dst "CUDA 12.8.props"))) {
+            $src = Join-Path $env:CUDA_PATH "extras\visual_studio_integration\MSBuildExtensions"
+            if (Test-Path $src) { Copy-Item "$src\*" $dst -Force }
+          }
+          if (-not (Test-Path (Join-Path $dst "CUDA 12.8.props"))) { throw "No CUDA toolset: CUDA 12.8.props нет в $dst" }
+          foreach ($f in "include\cuda_runtime.h","lib\x64\cudart.lib","lib\x64\cublas.lib","lib\x64\cublasLt.lib",
+                         "bin\nvcc.exe","bin\cudart64_12.dll","bin\cublas64_12.dll","bin\cublasLt64_12.dll") {
+            if (-not (Test-Path (Join-Path $env:CUDA_PATH $f))) { throw "CUDA component missing: $f" }
+          }
+          nvcc --version
+
+      - name: Configure (sm_61-real, MMQ, AVX2, FA q8_0)
+        run: |
+          cmake -S llama.cpp -B build -G "Visual Studio 17 2022" -A x64 -T "cuda=$env:CUDA_PATH" `
             -DGGML_CUDA=ON `
-            -DCMAKE_CUDA_ARCHITECTURES="61" `
+            -DCMAKE_CUDA_ARCHITECTURES="61-real" `
             -DGGML_CUDA_FORCE_MMQ=ON `
-            -DGGML_CUDA_FA_ALL_QUANTS=OFF `
-            -DGGML_NATIVE=OFF `
-            -DGGML_AVX2=ON `
-            -DGGML_AVX512=OFF `
+            -DGGML_CUDA_FA_QUANTS="q8_0-q8_0;f16-f16;q4_0-q4_0" `
+            -DGGML_CUDA_CCCL_VERSION=v3.4.3 `
+            -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_BMI2=ON -DGGML_AVX512=OFF `
+            -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=OFF -DGGML_CPU_ALL_VARIANTS=OFF `
             -DLLAMA_OPENSSL=OFF `
-            -DLLAMA_BUILD_TESTS=OFF `
-            -DLLAMA_BUILD_EXAMPLES=OFF `
-            -DLLAMA_BUILD_SERVER=ON
+            -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF `
+            -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_APP=OFF
+          # для старых тегов (до появления GGML_CUDA_FA_QUANTS) замени строку FA на -DGGML_CUDA_FA_ALL_QUANTS=ON
 
-      - name: Build llama-server
-        run: cmake --build build --config Release --target llama-server -j 2
+      - name: Build (llama-server + llama-bench)
+        run: cmake --build build --config Release --target llama-server llama-bench --parallel 3
 
-      - name: Package binaries
+      - name: Assemble prism payload (самодостаточная папка)
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item build\bin\Release\*.exe dist\
-          Copy-Item build\bin\Release\*.dll dist\
-          Copy-Item "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\bin\cudart64_12.dll" dist\
-          Copy-Item "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\bin\cublas64_12.dll" dist\
-          Copy-Item "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\bin\cublasLt64_12.dll" dist\
+          $ErrorActionPreference = "Stop"
+          $bin = (Get-ChildItem build -Recurse -Filter llama-server.exe | Select-Object -First 1).DirectoryName
+          $out = "payload/prism"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          Copy-Item "$bin\*.dll" $out
+          Copy-Item "$bin\llama-server.exe" "$out\llama-server-real.exe"   # имя сразу под обёртку
+          Copy-Item "$bin\llama-bench.exe" $out
+          Copy-Item "$env:CUDA_PATH\bin\cudart64_12.dll","$env:CUDA_PATH\bin\cublas64_12.dll","$env:CUDA_PATH\bin\cublasLt64_12.dll" $out
+          Copy-Item "$env:SystemRoot\System32\msvcp140.dll","$env:SystemRoot\System32\vcruntime140.dll","$env:SystemRoot\System32\vcruntime140_1.dll" $out
+          $vcomp = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022\*\VC\Redist\MSVC\*\x64\Microsoft.VC*.OpenMP\vcomp140.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($vcomp) { Copy-Item $vcomp.FullName $out } else { Write-Warning "vcomp140.dll не найден" }
+          $commit = git -C llama.cpp rev-parse --short HEAD
+          @(
+            "build_date : $(Get-Date -Format o)"
+            "source     : ggml-org/llama.cpp @ ${{ inputs.llama_cpp_ref }} ($commit)"
+            "cuda       : 12.8.0 | arch: sm_61-real (Pascal) | FORCE_MMQ=ON"
+            "fa_quants  : q8_0-q8_0;f16-f16;q4_0-q4_0 | CCCL v3.4.3"
+            "cpu        : AVX2+FMA+F16C+BMI2, AVX512=OFF, native=OFF"
+          ) | Set-Content "$out\BUILD_INFO.txt"
+          @(
+            '@echo off'
+            'cd /d "%~dp0"'
+            'echo === version ==='
+            'llama-server-real.exe --version'
+            'echo === devices (ожидаем CUDA0: GTX 1080 Ti) ==='
+            'llama-server-real.exe --list-devices'
+            'pause'
+          ) | Set-Content "$out\check.cmd" -Encoding ASCII
 
-      - name: Upload Artifact
+      - name: Smoke test (PATH без CUDA — папка обязана быть самодостаточной)
+        run: |
+          $out = (Resolve-Path "payload/prism").Path
+          $env:PATH = "$out;$env:SystemRoot\System32;$env:SystemRoot"
+          & "$out\llama-server-real.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "smoke test failed: $LASTEXITCODE" }
+
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: llama-server-win-cuda-sm61
-          path: dist/*
+          name: llama.cpp-prism-sm61-cuda12.8-avx2
+          path: payload/prism/*
+          if-no-files-found: error
