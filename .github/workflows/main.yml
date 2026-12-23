@@ -1,0 +1,46 @@
+name: Build llama.cpp Windows CUDA sm_61
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout llama.cpp
+        uses: actions/checkout@v4
+
+      - name: Setup CUDA 12.6
+        uses: Jimver/cuda-toolkit@v0.2.21
+        with:
+          cuda: '12.6.3'
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "curand", "curand_dev"]'
+
+      - name: Configure CMake (Pascal sm_61 + AVX2)
+        run: |
+          cmake -B build -G "Visual Studio 17 2022" -A x64 `
+            -DGGML_CUDA=ON `
+            -DCMAKE_CUDA_ARCHITECTURES="61" `
+            -DGGML_CUDA_FORCE_MMQ=ON `
+            -DGGML_NATIVE=OFF `
+            -DGGML_AVX2=ON `
+            -DGGML_AVX512=OFF `
+            -DLLAMA_OPENSSL=OFF `
+            -DLLAMA_BUILD_TESTS=OFF `
+            -DLLAMA_BUILD_EXAMPLES=OFF `
+            -DLLAMA_BUILD_SERVER=ON
+
+      - name: Build llama-server
+        run: cmake --build build --config Release --target llama-server -j 4
+
+      - name: Package binaries
+        run: |
+          mkdir dist
+          Copy-Item build\bin\Release\*.exe dist\
+          Copy-Item build\bin\Release\*.dll dist\
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-server-win-cuda-sm61
+          path: dist/*
