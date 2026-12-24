@@ -1,4 +1,4 @@
-name: llama.cpp prism — Windows x64 CUDA Pascal sm_61 (v5 full replace)
+name: llama.cpp prism — Windows x64 CUDA Pascal sm_61 (v6 full replace)
 
 on:
   workflow_dispatch:
@@ -130,31 +130,45 @@ jobs:
         shell: pwsh
         run: choco install ninja -y --no-progress
 
-      - name: Patch supports_op — sparse-attention ops to CPU on cc<750
+      - name: Patch supports_op via backend vtable wrapper (cc<750 -> CPU for sparse ops)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $f = "llama.cpp\ggml\src\ggml-cuda\ggml-cuda.cu"
           $src = Get-Content $f -Raw
-          $guard = ' if (ggml_cuda_info().devices[dev_ctx->device].cc < 750) return false;'
-          $anchors = @(
-            'case GGML_OP_LIGHTNING_INDEXER:',
-            'case GGML_OP_TOP_K_MASK:',
-            'case GGML_OP_SOLVE_TRI:',
-            'case GGML_OP_TRI:',
-            'case GGML_OP_DIAG:'
-          )
-          foreach ($a in $anchors) {
-            $n = ([regex]::Matches($src, [regex]::Escape($a))).Count
-            if ($n -ne 1) { throw "anchor not unique or missing: '$a' count=$n" }
-            $src = $src.Replace($a, $a + $guard)
-          }
+
+          $anchor = '/* .supports_op             = */ ggml_backend_cuda_device_supports_op,'
+          $n = ([regex]::Matches($src, [regex]::Escape($anchor))).Count
+          if ($n -ne 1) { throw "vtable anchor not unique or missing: count=$n" }
+
+          $wrapper = @(
+            'static bool ggml_prism_supports_op(ggml_backend_dev_t dev, ggml_tensor * op) {',
+            '    ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;',
+            '    if (ggml_cuda_info().devices[dev_ctx->device].cc < 750) {',
+            '        switch (op->op) {',
+            '            case GGML_OP_LIGHTNING_INDEXER:',
+            '            case GGML_OP_TOP_K_MASK:',
+            '            case GGML_OP_SOLVE_TRI:',
+            '            case GGML_OP_TRI:',
+            '            case GGML_OP_DIAG:',
+            '                return false;',
+            '            default:',
+            '                break;',
+            '        }',
+            '    }',
+            '    return ggml_backend_cuda_device_supports_op(dev, op);',
+            '}',
+            ''
+          ) -join "`n"
+
+          $newIface = '/* .supports_op             = */ ggml_prism_supports_op,'
+          $src = $src.Replace($anchor, $wrapper + $newIface)
           Set-Content -Path $f -Value $src -Encoding UTF8 -NoNewline
+
           $check = Get-Content $f -Raw
-          foreach ($a in $anchors) {
-            if (-not $check.Contains($a + $guard)) { throw "patch not applied for: $a" }
-          }
-          Write-Host "Pascal patch applied to 5 anchors."
+          if (-not $check.Contains('static bool ggml_prism_supports_op(')) { throw "wrapper definition missing after patch" }
+          if (-not $check.Contains('/* .supports_op             = */ ggml_prism_supports_op,')) { throw "vtable not rewired after patch" }
+          Write-Host "vtable patch applied: supports_op wrapped for cc<750."
 
       - name: Configure with Ninja Multi-Config
         shell: pwsh
@@ -255,7 +269,7 @@ jobs:
             "source     : ggml-org/llama.cpp @ ${{ inputs.llama_cpp_ref }} ($commit)"
             "cuda       : ${{ inputs.cuda_version }} | arch: sm_61-real | FORCE_MMQ=ON"
             "cccl       : $env:CCCL_TAG ($env:CCCL_SHA)"
-            "patch      : supports_op cc<750 -> CPU for LIGHTNING_INDEXER, TOP_K_MASK, SOLVE_TRI, TRI, DIAG"
+            "patch      : vtable supports_op wrapper, cc<750 -> CPU for LIGHTNING_INDEXER, TOP_K_MASK, SOLVE_TRI, TRI, DIAG"
             "fa_quants  : ${{ inputs.fa_quants }}"
           ) | Set-Content "$out\BUILD_INFO.txt"
           @(
@@ -277,7 +291,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: llama.cpp-prism-sm61-cuda${{ inputs.cuda_version }}-avx2-v5
+          name: llama.cpp-prism-sm61-cuda${{ inputs.cuda_version }}-avx2-v6
           path: payload/prism/*
           if-no-files-found: error
 
